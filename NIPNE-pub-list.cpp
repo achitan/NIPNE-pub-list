@@ -22,6 +22,19 @@
 #endif
 #include <boost/program_options.hpp>
 #include <boost/algorithm/string.hpp>
+#include <csignal>
+#include <filesystem>
+#include <random>
+#ifdef _WIN32
+    #define WIN32_LEAN_AND_MEAN
+    #define NOMINMAX
+    #include <windows.h>
+    #include <direct.h>
+#else
+    #include <stdlib.h>
+    #include <termios.h>
+    #include <unistd.h>
+#endif
 
 static std::string stringPage;
 static std::map<long, std::vector<std::string>> publicationMap;
@@ -32,6 +45,7 @@ static std::vector<std::string> idsOnNIPNE;
 static std::vector<std::string> yearsOnNIPNE;
 static std::map<std::string, std::string> journalIdCache; // NIPNE tag -> id_revista
 static std::map<std::string, float> SRImap;
+static std::string sessionCookieFile;
 static std::string lastListingHtml; // raw NIPNE listing, kept for the pre-delete backup
 static bool journalLookupFailed = false;
 static std::string yr;
@@ -101,7 +115,7 @@ static HttpResult httpRequest(const std::string& url, const HttpOptions& opts = 
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 180L);
         if (opts.postFields) curl_easy_setopt(curl, CURLOPT_POSTFIELDS, opts.postFields->c_str());
         if (!opts.referer.empty()) curl_easy_setopt(curl, CURLOPT_REFERER, opts.referer.c_str());
-        if (opts.useNipneSession) curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "logon.txt");
+        if (opts.useNipneSession) curl_easy_setopt(curl, CURLOPT_COOKIEFILE, sessionCookieFile.c_str());
         else curl_easy_setopt(curl, CURLOPT_USERAGENT, "Mozilla/5.0 (compatible; NIPNE-Updater/1.0)");
 
         r.code = curl_easy_perform(curl);
@@ -174,6 +188,132 @@ struct RunFlags {
 };
 static int runUpdate(const std::string& author, const std::string& uname, const std::string& pass, const RunFlags& flags);
 
+// Password and session cookie handling.
+static std::string sessionDir;
+static volatile std::sig_atomic_t echoDisabled = 0;
+#ifdef _WIN32
+static HANDLE consoleInput = INVALID_HANDLE_VALUE;
+static DWORD savedConsoleMode = 0;
+#else
+static termios savedTerminal;
+#endif
+
+static void restoreEcho() {
+    if (!echoDisabled) return;
+#ifdef _WIN32
+    SetConsoleMode(consoleInput, savedConsoleMode);
+#else
+    tcsetattr(STDIN_FILENO, TCSANOW, &savedTerminal);
+#endif
+    echoDisabled = 0;
+}
+
+static void removeSessionFiles() {
+    if (!sessionCookieFile.empty()) std::remove(sessionCookieFile.c_str());
+    if (!sessionDir.empty()) {
+#ifdef _WIN32
+        _rmdir(sessionDir.c_str());
+#else
+        rmdir(sessionDir.c_str());
+#endif
+    }
+}
+
+// Ctrl-C must not leave the terminal silent or the session cookie on disk.
+static void handleInterrupt(int) {
+    restoreEcho();
+    removeSessionFiles();
+    std::_Exit(130);
+}
+
+// Removes the cookie however the run ends, short of a forced kill.
+struct SessionFilesGuard {
+    ~SessionFilesGuard() { removeSessionFiles(); }
+};
+
+// The folder is unique to this run and private to the user: mkdtemp creates it with mode
+// 0700, and on Windows the temp folder is already inside the user's own profile. Using the
+// temp folder also keeps the cookie off AFS on lxplus, where unix file modes don't apply.
+static bool createSessionDir() {
+    std::error_code ec;
+    const std::filesystem::path base = std::filesystem::temp_directory_path(ec);
+    if (ec) return false;
+
+    std::filesystem::path dir;
+#ifdef _WIN32
+    std::random_device rd;
+    for (int attempt = 0; attempt < 10 && dir.empty(); ++attempt) {
+        std::filesystem::path candidate = base / ("nipne-session-" + std::to_string(rd()) + std::to_string(rd()));
+        if (std::filesystem::create_directory(candidate, ec) && !ec) dir = candidate;
+    }
+    if (dir.empty()) return false;
+#else
+    std::string pattern = (base / "nipne-session-XXXXXX").string();
+    std::vector<char> buffer(pattern.begin(), pattern.end());
+    buffer.push_back('\0');
+    if (!mkdtemp(buffer.data())) return false;
+    dir = buffer.data();
+#endif
+    sessionDir = dir.string();
+    sessionCookieFile = (dir / "session-cookie.txt").string();
+    return true;
+}
+
+static std::string environmentValue(const char* name) {
+    std::string value;
+#ifdef _WIN32
+    char* buffer = nullptr;
+    size_t length = 0;
+    if (_dupenv_s(&buffer, &length, name) == 0 && buffer) {
+        value = buffer;
+        free(buffer);
+    }
+#else
+    const char* found = std::getenv(name);
+    if (found) value = found;
+#endif
+    return value;
+}
+
+// Prompts without echo at a terminal. Piped input is read as it is, without a prompt.
+static bool readPasswordLine(std::string& password) {
+    bool atTerminal = false;
+#ifdef _WIN32
+    consoleInput = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode = 0;
+    if (GetConsoleMode(consoleInput, &mode)) {
+        atTerminal = true;
+        savedConsoleMode = mode;
+        echoDisabled = 1;
+        SetConsoleMode(consoleInput, mode & ~static_cast<DWORD>(ENABLE_ECHO_INPUT));
+    }
+#else
+    if (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &savedTerminal) == 0) {
+        atTerminal = true;
+        termios silent = savedTerminal;
+        silent.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+        echoDisabled = 1;
+        tcsetattr(STDIN_FILENO, TCSANOW, &silent);
+    }
+#endif
+    if (atTerminal) std::cerr << "NIPNE password: " << std::flush;
+    const bool gotLine = static_cast<bool>(std::getline(std::cin, password));
+    restoreEcho();
+    if (atTerminal) std::cerr << std::endl;
+    if (!password.empty() && password.back() == '\r') password.pop_back();
+    return gotLine;
+}
+
+static bool obtainPassword(std::string& password) {
+    password = environmentValue("NIPNE_PASSWORD");
+    if (password.empty() && !readPasswordLine(password)) password.clear();
+    if (password.empty()) {
+        std::cerr << "No NIPNE password given." << std::endl;
+        return false;
+    }
+    return true;
+}
+
 namespace po = boost::program_options;
 
 int main(int argc, char* argv[]) {
@@ -189,7 +329,6 @@ int main(int argc, char* argv[]) {
         ("help", "produce help message")
         ("author,a", po::value<std::string>(), "author name")
         ("username,u", po::value<std::string>(), "username for NIPNE login")
-        ("password,p", po::value<std::string>(), "password for NIPNE login")
         ("srifile,s", po::value<std::string>(), "SRI file name")
         ("year,y", po::value<std::string>(&yr), "choose the publication year (optional)")
         ("test,t", po::bool_switch(&testrun), "only check the command line, then exit")
@@ -198,8 +337,14 @@ int main(int argc, char* argv[]) {
         ("allow-shrink", po::bool_switch(&flags.allowShrink), "proceed even if far fewer articles will be uploaded than deleted")
         ;
     po::variables_map vm;
-    po::store(po::parse_command_line(argc, argv, desc), vm);
-    po::notify(vm);
+    try {
+        po::store(po::parse_command_line(argc, argv, desc), vm);
+        po::notify(vm);
+    }
+    catch (const po::error& e) {
+        std::cerr << e.what() << "\nRun with --help to see the options." << std::endl;
+        return EXIT_FAILURE;
+    }
 
     if (vm.count("help")) {
         std::cout << desc << std::endl;
@@ -224,16 +369,26 @@ int main(int argc, char* argv[]) {
         std::cout << "File containing SRI: " << vm["srifile"].as<std::string>() << std::endl;
         SRIfileName = vm["srifile"].as<std::string>();
     }
-    if (vm.count("username") && vm.count("password")) {
+    if (vm.count("username")) {
         std::cout << "Username for NIPNE login: " << vm["username"].as<std::string>() << std::endl;
-        std::cout << "Password for NIPNE login set" << std::endl;
         uname = vm["username"].as<std::string>();
-        pass = vm["password"].as<std::string>();
     }
     else {
-        std::cout << "Username or password not set!" << std::endl;
+        std::cout << "Username not set!" << std::endl;
         return EXIT_FAILURE;
     }
+
+    std::signal(SIGINT, handleInterrupt);
+    std::signal(SIGTERM, handleInterrupt);
+
+    if (!obtainPassword(pass)) {
+        return EXIT_FAILURE;
+    }
+    if (!createSessionDir()) {
+        std::cerr << "Could not create a private temporary folder for the session cookie." << std::endl;
+        return EXIT_FAILURE;
+    }
+    SessionFilesGuard sessionFilesGuard;
 
     curl_global_init(CURL_GLOBAL_ALL);
 
@@ -241,7 +396,13 @@ int main(int argc, char* argv[]) {
         readSRI(SRIfileName);
     }
 
-    int rc = runUpdate(author, uname, pass, flags);
+    int rc = EXIT_FAILURE;
+    try {
+        rc = runUpdate(author, uname, pass, flags);
+    }
+    catch (const std::exception& e) {
+        std::cerr << "Stopped by an unexpected error: " << e.what() << std::endl;
+    }
 
     curl_global_cleanup();
     return rc;
@@ -703,7 +864,7 @@ bool login(std::string uname, std::string pass) {
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postData.c_str());
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, getString);
     curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "");
-    curl_easy_setopt(curl, CURLOPT_COOKIEJAR, "logon.txt");
+    curl_easy_setopt(curl, CURLOPT_COOKIEJAR, sessionCookieFile.c_str());
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_REFERER, NIPNE_BASE_URL "/index.php");
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
@@ -718,11 +879,11 @@ bool login(std::string uname, std::string pass) {
             loggedIn = true;
         }
         else {
-            std::cout << "Login did NOT authenticate. Server returned:\n"
-                << stringPage << "\n--- END LOGIN PAGE ---" << std::endl;
+            std::cerr << "Login failed: NIPNE did not accept the username and password." << std::endl;
         }
     }
     curl_easy_cleanup(curl);
+    stringPage.clear();
     return loggedIn;
 }
 

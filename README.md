@@ -38,24 +38,36 @@ Win32 builds need the `x86-windows` packages as well.
 Always start with a dry run. It logs in, reads from both sites, runs every check and prints the plan, without changing anything on NIPNE:
 
 ```bash
-./NIPNE-pub-list -a "<surname, name>" -u <nipne_username> -p <nipne_password> --dry-run
+./NIPNE-pub-list -a "<surname, name>" -u <nipne_username> --dry-run
 ```
 
 If the plan looks right, run the same command without `--dry-run`:
 
 ```bash
-./NIPNE-pub-list -a "<surname, name>" -u <nipne_username> -p <nipne_password>
+./NIPNE-pub-list -a "<surname, name>" -u <nipne_username>
 ```
 
 To replace only the articles from one year, add `-y`:
 
 ```bash
-./NIPNE-pub-list -a "<surname, name>" -u <nipne_username> -p <nipne_password> -y 2025
+./NIPNE-pub-list -a "<surname, name>" -u <nipne_username> -y 2025
 ```
 
 Use your complete name as it appears on INSPIRE. A short or common name can also match other people's papers, so check the article count in the plan.
 
-> **Password safety:** on a shared machine such as lxplus, other users may be able to see a password passed with `-p` while the program runs. It can also stay in your shell history.
+### Your password
+
+The program asks for your NIPNE password at a hidden prompt, so it never appears on the command line, in your shell history or in the process list. There is no `-p` option any more.
+
+For a script or batch job, set the `NIPNE_PASSWORD` environment variable instead. On Linux, this sets it without showing or saving the password:
+
+```bash
+read -rs NIPNE_PASSWORD && export NIPNE_PASSWORD
+```
+
+Run `unset NIPNE_PASSWORD` when you're done. Don't write the password into a script or type `NIPNE_PASSWORD=...` directly, because that ends up in a file or your shell history.
+
+The program can also read the password from piped input, if nothing else is set.
 
 ### Options
 
@@ -63,7 +75,6 @@ Use your complete name as it appears on INSPIRE. A short or common name can also
 |---|---|
 | `-a`, `--author` | Author name to search for on INSPIRE. Required. |
 | `-u`, `--username` | NIPNE username. Required, except with `-t`. |
-| `-p`, `--password` | NIPNE password. Required, except with `-t`. |
 | `-y`, `--year` | Only delete and upload articles from this year. |
 | `--dry-run` | Run every check and print the plan, without deleting or uploading. |
 | `--allow-empty` | Accept an empty NIPNE listing, for a first run or recovery after a wipe. |
@@ -119,16 +130,17 @@ If NIPNE doesn't recognise a journal, the program prints a warning and uploads t
 
 ## Files it creates
 
-All of these are written to the folder you run the program from, and git ignores them.
+These are written to the folder you run the program from, and git ignores them.
 
 | File | Contents |
 |---|---|
-| `logon.txt` | Your NIPNE session cookie. Treat it like a password and don't share it. |
 | `nipne-backup-<date>-<time>.html` | The NIPNE list page as it was before deleting. |
 | `nipne-upload-plan-<date>-<time>.tsv` | The articles the run planned to upload. |
 | `nipne-failed-uploads-<date>-<time>.tsv` | The articles that failed to upload, if any. |
 
 The backup is a saved web page, not something the program can restore from. If you need to bring an entry back, you'll have to re-enter it by hand.
+
+Your NIPNE session cookie is kept separately, in a new private folder inside the system temp folder. It's deleted when the program ends, including after an error or Ctrl-C. A forced kill or a crash can leave it behind, in a folder named `nipne-session-*`. Older versions wrote it to `logon.txt` in the current folder, so delete that file if you still have one.
 
 ## If something goes wrong
 
