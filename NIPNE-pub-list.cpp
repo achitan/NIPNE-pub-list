@@ -353,7 +353,7 @@ void getInspirePublications(std::string author) {
                 numAuthors = meta["author_count"].asUInt();
             }
 
-            std::string authorsStr = "Adrian Chitan et al.";
+            std::string authorsStr = authorSearch + " et al.";
             if (!coll.empty() && coll.find("ATLAS") != std::string::npos) {
                 authorsStr = "ATLAS Collaboration (George Aad, ..., " + authorSearch + ", ...)";
             }
