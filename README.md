@@ -55,6 +55,8 @@ To replace only the articles from one year, add `-y`:
 
 Use your complete name as it appears on INSPIRE. A short or common name can also match other people's papers, so check the article count in the plan.
 
+The same name is written on your records, so `"surname, name"` becomes `Name Surname`. If you type it all in lowercase, each word gets a capital letter, including words like `van der`. To control the spelling exactly, type it as you want it, such as `"van der Berg, Jan"`. The program prints the result as `Author name on records` when it starts.
+
 ### Your password
 
 The program asks for your NIPNE password at a hidden prompt, so it never appears on the command line, in your shell history or in the process list. There is no `-p` option any more.
@@ -120,6 +122,9 @@ With `-y`, only entries with that year in their NIPNE reference are deleted, and
 Each uploaded article has:
 
 - The title, with LaTeX markup simplified.
+- The author, built from the `-a` name:
+  - `Name Surname,..., ATLAS Collaboration` if ATLAS is among the collaborations INSPIRE lists for the paper.
+  - `Name Surname et al.` for any other paper.
 - The journal reference and year.
 - The citation count **without self-citations**.
 - The author count from INSPIRE.
@@ -158,7 +163,5 @@ Running again is safe because each run replaces the entries it finds with a fres
 
 ## Known limitations
 
-- **The author name on each record is fixed in the code.** Uploaded records use `Adrian Chitan et al.`, or an ATLAS form of that name when ATLAS is the first listed collaboration. Anyone else needs to change this in `getInspirePublications` before running the program.
-- Only the first collaboration on a paper is checked, so a combined CMS and ATLAS paper can get the `et al.` form.
 - Correct author counts for the papers you worked on directly must be entered by hand, and need re-entering after each full run.
 - The `-s` SRI file has no effect yet.

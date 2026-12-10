@@ -22,6 +22,7 @@
 #endif
 #include <boost/program_options.hpp>
 #include <boost/algorithm/string.hpp>
+#include <cctype>
 #include <csignal>
 #include <filesystem>
 #include <random>
@@ -45,6 +46,7 @@ static std::vector<std::string> idsOnNIPNE;
 static std::vector<std::string> yearsOnNIPNE;
 static std::map<std::string, std::string> journalIdCache; // NIPNE tag -> id_revista
 static std::map<std::string, float> SRImap;
+static std::string authorNameOnRecords;
 static std::string sessionCookieFile;
 static std::string lastListingHtml; // raw NIPNE listing, kept for the pre-delete backup
 static bool journalLookupFailed = false;
@@ -158,6 +160,31 @@ std::string sanitizeTitleForNipne(std::string title) {
     replacePart(title, "{", "");
     replacePart(title, "}", "");
     return title;
+}
+
+// Turns the -a value ("surname, name") into the form shown on records ("Name Surname").
+// All-lowercase input gets capitals; anything else is kept as typed, to preserve names like McDonald.
+std::string authorNameForRecords(std::string name) {
+    replacePart(name, "\"", "");
+    replacePart(name, "'", "");
+
+    const size_t comma = name.find(',');
+    if (comma != std::string::npos) {
+        name = boost::algorithm::trim_copy(name.substr(comma + 1)) + " " + boost::algorithm::trim_copy(name.substr(0, comma));
+    }
+    boost::algorithm::trim(name);
+
+    const bool hasCapitals = std::any_of(name.begin(), name.end(),
+        [](unsigned char c) { return std::isupper(c) != 0; });
+    if (!hasCapitals) {
+        bool startOfWord = true;
+        for (char& c : name) {
+            const unsigned char u = static_cast<unsigned char>(c);
+            if (startOfWord && u < 128) c = static_cast<char>(std::toupper(u));
+            startOfWord = (c == ' ' || c == '-');
+        }
+    }
+    return name;
 }
 
 bool parseJsonString(const std::string& rawJson, Json::Value& root) {
@@ -353,6 +380,8 @@ int main(int argc, char* argv[]) {
     if (vm.count("author")) {
         std::cout << "Author: " << vm["author"].as<std::string>() << std::endl;
         author = vm["author"].as<std::string>();
+        authorNameOnRecords = authorNameForRecords(author);
+        std::cout << "Author name on records: " << authorNameOnRecords << std::endl;
         while (author.find(" ") != std::string::npos)
             author.replace(author.find(" "), 1, "%20");
     }
@@ -768,10 +797,15 @@ bool getInspirePublications(std::string author) {
 
             std::string href = "https://inspirehep.net/api/literature/" + std::to_string(ID);
 
-            std::string coll = "";
-            if (meta.isMember("collaborations") && meta["collaborations"].isArray() && !meta["collaborations"].empty()) {
-                if (meta["collaborations"][0].isMember("value") && meta["collaborations"][0]["value"].isString())
-                    coll = meta["collaborations"][0]["value"].asString();
+            // Any listed collaboration counts: combined papers often name another one first.
+            bool isAtlasPaper = false;
+            if (meta.isMember("collaborations") && meta["collaborations"].isArray()) {
+                for (const auto& collaboration : meta["collaborations"]) {
+                    if (collaboration.isObject() && collaboration["value"].isString()
+                        && collaboration["value"].asString().find("ATLAS") != std::string::npos) {
+                        isAtlasPaper = true;
+                    }
+                }
             }
 
             size_t numAuthors = 1;
@@ -779,10 +813,8 @@ bool getInspirePublications(std::string author) {
                 numAuthors = meta["author_count"].asUInt();
             }
 
-            std::string authorsStr = "Adrian Chitan et al.";
-            if (!coll.empty() && coll.find("ATLAS") != std::string::npos) {
-                authorsStr = "ATLAS Collaboration (George Aad, ..., Adrian Chitan, ...)";
-            }
+            const std::string authorsStr = authorNameOnRecords
+                + (isAtlasPaper ? ",..., ATLAS Collaboration" : " et al.");
             std::string no_auths = std::to_string(numAuthors);
 
             std::string j_full = getFullJournalName(j_short);
