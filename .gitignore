@@ -365,3 +365,8 @@ FodyWeavers.xsd
 
 # NIPNE session cookie written by login()
 logon.txt
+
+# Files written next to the program by each run
+nipne-backup-*
+nipne-upload-plan-*
+nipne-failed-uploads-*

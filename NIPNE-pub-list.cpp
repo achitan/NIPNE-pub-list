@@ -10,6 +10,10 @@
 #include <future>
 #include <mutex>
 #include <atomic>
+#include <chrono>
+#include <ctime>
+#include <set>
+#include <thread>
 #include <curl/curl.h>
 #if __has_include(<jsoncpp/json/json.h>)
     #include <jsoncpp/json/json.h>
@@ -28,7 +32,17 @@ static std::vector<std::string> idsOnNIPNE;
 static std::vector<std::string> yearsOnNIPNE;
 static std::map<std::string, std::string> journalIdCache; // NIPNE tag -> id_revista
 static std::map<std::string, float> SRImap;
+static std::string lastListingHtml; // raw NIPNE listing, kept for the pre-delete backup
+static bool journalLookupFailed = false;
 static std::string yr;
+
+// Overridable at compile time so the failure tests can target a local fake server.
+#ifndef NIPNE_BASE_URL
+#define NIPNE_BASE_URL "https://dbpub.nipne.ro"
+#endif
+#ifndef INSPIRE_BASE_URL
+#define INSPIRE_BASE_URL "https://inspirehep.net"
+#endif
 
 // Thread-safe callback: writes to the std::string* passed via CURLOPT_WRITEDATA
 static size_t writeToString(void* contents, size_t size, size_t nmemb, void* userp) {
@@ -44,6 +58,67 @@ static size_t getString(void* contents, size_t size, size_t nmemb, void* userp) 
     size_t realsize = size * nmemb;
     stringPage.append(static_cast<char*>(contents), realsize);
     return realsize;
+}
+
+struct HttpResult {
+    CURLcode code = CURLE_FAILED_INIT;
+    long status = 0;
+    std::string body;
+    bool ok() const { return code == CURLE_OK && status == 200; }
+};
+
+struct HttpOptions {
+    const std::string* postFields = nullptr;
+    bool useNipneSession = false;
+    std::string referer;
+    // True when sending the request twice can't create a second record. A timed-out
+    // upload may still have been stored, so uploads only retry when it was never received.
+    bool safeToRepeat = true;
+};
+
+static bool shouldRetry(const HttpResult& r, bool safeToRepeat) {
+    if (r.code == CURLE_COULDNT_RESOLVE_HOST || r.code == CURLE_COULDNT_CONNECT) return true;
+    if (r.code == CURLE_OK) {
+        if (r.status == 429 || r.status == 503) return true;
+        return safeToRepeat && r.status >= 500;
+    }
+    return safeToRepeat;
+}
+
+static HttpResult httpRequest(const std::string& url, const HttpOptions& opts = HttpOptions()) {
+    const int maxAttempts = 4;
+    HttpResult r;
+    for (int attempt = 1; attempt <= maxAttempts; ++attempt) {
+        r = HttpResult();
+        CURL* curl = curl_easy_init();
+        if (!curl) return r;
+        curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToString);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &r.body);
+        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L); // required: requests run on worker threads
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 180L);
+        if (opts.postFields) curl_easy_setopt(curl, CURLOPT_POSTFIELDS, opts.postFields->c_str());
+        if (!opts.referer.empty()) curl_easy_setopt(curl, CURLOPT_REFERER, opts.referer.c_str());
+        if (opts.useNipneSession) curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "logon.txt");
+        else curl_easy_setopt(curl, CURLOPT_USERAGENT, "Mozilla/5.0 (compatible; NIPNE-Updater/1.0)");
+
+        r.code = curl_easy_perform(curl);
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &r.status);
+        curl_easy_cleanup(curl);
+
+        if (r.ok() || attempt == maxAttempts || !shouldRetry(r, opts.safeToRepeat)) break;
+        // INSPIRE counts blocked requests against its 5 s rate-limit window.
+        int waitSeconds = (r.code == CURLE_OK && r.status == 429) ? 6 : 2 * attempt;
+        std::this_thread::sleep_for(std::chrono::seconds(waitSeconds));
+    }
+    return r;
+}
+
+static std::string describe(const HttpResult& r) {
+    if (r.code != CURLE_OK) return curl_easy_strerror(r.code);
+    return "HTTP " + std::to_string(r.status);
 }
 
 std::string urlEncode(CURL* curl, const std::string& value) {
@@ -78,18 +153,26 @@ bool parseJsonString(const std::string& rawJson, Json::Value& root) {
     return Json::parseFromStream(builder, iss, &root, &errs);
 }
 
-void getInspirePublications(std::string author);
+bool getInspirePublications(std::string author);
 void readSRI(std::string file);
-void login(std::string uname = "fake", std::string pass = "fake");
-void getListOfPublications();
+bool login(std::string uname = "fake", std::string pass = "fake");
+bool getListOfPublications();
 bool placePublication(const std::vector<std::string>& pub, const std::string& idRevista);
 bool deletePublicationById(const std::string& id);
 void deletePublicationByTitle(const std::string& targetTitle);
-void deleteAllPublications(unsigned int numThreads = 8);
-void uploadAllPublications(unsigned int numThreads = 8);
+std::vector<std::string> deleteAllPublications(const std::vector<std::string>& targetIds, unsigned int numThreads = 8);
+std::vector<size_t> uploadAllPublications(const std::vector<std::vector<std::string>>& targetPubs,
+    const std::vector<std::string>& resolvedIds, unsigned int numThreads = 8);
 std::string getFullJournalName(const std::string& shortTitle);
-std::string getNipneJournalId(std::string& tag);
+std::string getNipneJournalId(std::string& tag, bool* failed = nullptr);
 void testJournalMappings();
+
+struct RunFlags {
+    bool dryRun = false;
+    bool allowEmpty = false;
+    bool allowShrink = false;
+};
+static int runUpdate(const std::string& author, const std::string& uname, const std::string& pass, const RunFlags& flags);
 
 namespace po = boost::program_options;
 
@@ -99,6 +182,7 @@ int main(int argc, char* argv[]) {
     static std::string pass = "";
     static std::string SRIfileName = "";
     bool testrun = false;
+    RunFlags flags;
 
     po::options_description desc("Allowed options");
     desc.add_options()
@@ -108,7 +192,10 @@ int main(int argc, char* argv[]) {
         ("password,p", po::value<std::string>(), "password for NIPNE login")
         ("srifile,s", po::value<std::string>(), "SRI file name")
         ("year,y", po::value<std::string>(&yr), "choose the publication year (optional)")
-        ("test,t", po::bool_switch(&testrun), "do a test run")
+        ("test,t", po::bool_switch(&testrun), "only check the command line, then exit")
+        ("dry-run", po::bool_switch(&flags.dryRun), "run every check and print the plan, without deleting or uploading")
+        ("allow-empty", po::bool_switch(&flags.allowEmpty), "accept an empty NIPNE listing (first run, or recovery after a wipe)")
+        ("allow-shrink", po::bool_switch(&flags.allowShrink), "proceed even if far fewer articles will be uploaded than deleted")
         ;
     po::variables_map vm;
     po::store(po::parse_command_line(argc, argv, desc), vm);
@@ -154,23 +241,213 @@ int main(int argc, char* argv[]) {
         readSRI(SRIfileName);
     }
 
-    // 1. Fetch all published articles for the author from INSPIRE-HEP
-    getInspirePublications(author);
-
-    // 2. Log into NIPNE database
-    login(uname, pass);
-
-    // 3. Scrape existing NIPNE publications (to get their internal IDs for deletion)
-    getListOfPublications();
-
-    // 4. Delete existing publications (filtered by -y if provided, or all if omitted)
-    deleteAllPublications(8);
-
-    // 5. Re-upload publications from INSPIRE (filtered by -y if provided, or all if omitted)
-    uploadAllPublications(8);
+    int rc = runUpdate(author, uname, pass, flags);
 
     curl_global_cleanup();
-    return EXIT_SUCCESS;
+    return rc;
+}
+
+static std::string timestampNow() {
+    std::time_t now = std::time(nullptr);
+    std::tm tmNow{};
+#ifdef _WIN32
+    localtime_s(&tmNow, &now);
+#else
+    localtime_r(&now, &tmNow);
+#endif
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y%m%d-%H%M%S", &tmNow);
+    return buf;
+}
+
+static std::string tsvField(std::string value) {
+    replacePart(value, "\t", " ");
+    replacePart(value, "\r", " ");
+    replacePart(value, "\n", " ");
+    return value;
+}
+
+// Writes the given publications; returns false if the file could not be fully written.
+static bool writePublicationsTsv(const std::string& fileName, const std::vector<std::vector<std::string>>& pubs,
+    const std::vector<std::string>& resolvedIds, const std::vector<size_t>& indices) {
+    std::ofstream out(fileName, std::ios::binary);
+    out << "title\tyear\treference\tjournal\tid_revista\tnr_autori\tnr_citari\tdoi\n";
+    for (size_t i : indices) {
+        const auto& p = pubs[i];
+        out << tsvField(p.at(0)) << '\t' << p.at(8) << '\t' << tsvField(p.at(7)) << '\t' << tsvField(p.at(9)) << '\t'
+            << resolvedIds[i] << '\t' << p.at(6) << '\t' << p.at(2) << '\t' << p.at(1) << '\n';
+    }
+    out.close();
+    return !out.fail();
+}
+
+static bool abortRun(const std::string& why) {
+    std::cerr << "\nABORTED, nothing was changed on NIPNE: " << why << std::endl;
+    return false;
+}
+
+// Resolves every journal before anything is deleted, so a lookup failure can't strand a half-finished run.
+static bool prepareUploads(std::vector<std::vector<std::string>>& targetPubs, std::vector<std::string>& resolvedIds) {
+    std::map<std::string, size_t> unmatched;
+    std::set<std::string> matched;
+
+    for (auto& kv : publicationMap) {
+        auto pub = kv.second;
+        if (!yr.empty() && pub.at(8) != yr) continue;
+        bool failed = false;
+        std::string idRev = getNipneJournalId(pub.at(9), &failed);
+        if (failed) return abortRun("could not look up journal \"" + pub.at(9) + "\" on NIPNE.");
+        if (idRev.empty()) unmatched[pub.at(9)]++;
+        else matched.insert(pub.at(9));
+        targetPubs.push_back(pub);
+        resolvedIds.push_back(idRev);
+    }
+
+    if (!unmatched.empty() && matched.empty()) {
+        return abortRun("NIPNE recognised none of the journals, which suggests a lost session rather than unknown journals.");
+    }
+    for (const auto& kv : unmatched) {
+        std::cout << "WARNING: journal not found on NIPNE, " << kv.second << " article(s) will use tip_revista=2: "
+            << kv.first << std::endl;
+    }
+    return true;
+}
+
+static std::vector<std::string> selectDeleteTargets(bool& someHaveNoId) {
+    std::vector<std::string> targetIds;
+    someHaveNoId = false;
+    for (size_t i = 0; i < idsOnNIPNE.size(); ++i) {
+        if (!yr.empty() && yearsOnNIPNE[i] != yr) continue;
+        if (idsOnNIPNE[i].empty()) {
+            someHaveNoId = true;
+            std::cerr << "No delete link for: " << publicationsOnNIPNE[i] << std::endl;
+            continue;
+        }
+        targetIds.push_back(idsOnNIPNE[i]);
+    }
+    return targetIds;
+}
+
+static int runUpdate(const std::string& author, const std::string& uname, const std::string& pass, const RunFlags& flags) {
+    // 1. Fetch all published articles for the author from INSPIRE-HEP
+    if (!getInspirePublications(author)) {
+        abortRun("the INSPIRE fetch failed or was incomplete.");
+        return EXIT_FAILURE;
+    }
+
+    // 2. Log into NIPNE database
+    if (!login(uname, pass)) {
+        abortRun("the NIPNE login failed.");
+        return EXIT_FAILURE;
+    }
+
+    // 3. Scrape existing NIPNE publications (to get their internal IDs for deletion)
+    if (!getListOfPublications()) {
+        abortRun("the NIPNE publication list could not be read reliably.");
+        return EXIT_FAILURE;
+    }
+    if (idsOnNIPNE.empty() && !flags.allowEmpty) {
+        abortRun("NIPNE listed 0 publications, so uploading could duplicate everything if the listing is wrong. "
+            "If the database really is empty, re-run with --allow-empty.");
+        return EXIT_FAILURE;
+    }
+
+    // 4. Work out and check the whole plan while nothing has been changed yet
+    bool someHaveNoId = false;
+    const std::vector<std::string> targetIds = selectDeleteTargets(someHaveNoId);
+    if (someHaveNoId) {
+        abortRun("some publications have no delete link, so re-uploading them would create duplicates.");
+        return EXIT_FAILURE;
+    }
+
+    std::vector<std::vector<std::string>> targetPubs;
+    std::vector<std::string> resolvedIds;
+    if (!prepareUploads(targetPubs, resolvedIds)) return EXIT_FAILURE;
+
+    const std::string scope = yr.empty() ? "" : (" for year " + yr);
+    std::cout << "Plan" << scope << ": delete " << targetIds.size() << ", upload " << targetPubs.size() << "." << std::endl;
+
+    if (targetPubs.empty() && !targetIds.empty()) {
+        abortRun("this would delete " + std::to_string(targetIds.size()) + " publications and upload none.");
+        return EXIT_FAILURE;
+    }
+    if (targetPubs.size() * 10 < targetIds.size() * 9 && !flags.allowShrink) {
+        abortRun("this would delete " + std::to_string(targetIds.size()) + " publications but upload only "
+            + std::to_string(targetPubs.size()) + ". Entries added by hand would be lost. "
+            "To accept that, re-run with --allow-shrink.");
+        return EXIT_FAILURE;
+    }
+
+    if (flags.dryRun) {
+        std::cout << "Dry run: all checks passed, nothing was changed on NIPNE." << std::endl;
+        return EXIT_SUCCESS;
+    }
+    if (targetIds.empty() && targetPubs.empty()) {
+        std::cout << "Nothing to do" << scope << "." << std::endl;
+        return EXIT_SUCCESS;
+    }
+
+    // 5. Keep a copy of what is about to be replaced
+    const std::string stamp = timestampNow();
+    const std::string backupFile = "nipne-backup-" + stamp + ".html";
+    {
+        std::ofstream backup(backupFile, std::ios::binary);
+        backup << lastListingHtml;
+        backup.close();
+        if (backup.fail()) {
+            abortRun("could not write the backup file " + backupFile + ".");
+            return EXIT_FAILURE;
+        }
+    }
+    std::vector<size_t> allIndices(targetPubs.size());
+    for (size_t i = 0; i < allIndices.size(); ++i) allIndices[i] = i;
+    const std::string planFile = "nipne-upload-plan-" + stamp + ".tsv";
+    if (!writePublicationsTsv(planFile, targetPubs, resolvedIds, allIndices)) {
+        abortRun("could not write the plan file " + planFile + ".");
+        return EXIT_FAILURE;
+    }
+    std::cout << "Saved " << backupFile << " and " << planFile << std::endl;
+
+    // 6. Delete. Any failure stops here: uploading now would leave a stale copy next to the new one.
+    const size_t countBefore = idsOnNIPNE.size();
+    const std::vector<std::string> failedDeletes = deleteAllPublications(targetIds, 8);
+    if (!failedDeletes.empty()) {
+        std::cerr << "\nFAILED: could not delete " << failedDeletes.size() << " publication(s), IDs:";
+        for (const auto& id : failedDeletes) std::cerr << ' ' << id;
+        std::cerr << "\nNothing was uploaded. The other " << (targetIds.size() - failedDeletes.size())
+            << " are deleted, so re-run this command to finish. Backup: "
+            << backupFile << std::endl;
+        return EXIT_FAILURE;
+    }
+
+    // 7. Re-upload publications from INSPIRE
+    const std::vector<size_t> failedUploads = uploadAllPublications(targetPubs, resolvedIds, 8);
+    int rc = EXIT_SUCCESS;
+    if (!failedUploads.empty()) {
+        const std::string failedFile = "nipne-failed-uploads-" + stamp + ".tsv";
+        std::cerr << "\nFAILED: " << failedUploads.size() << " upload(s) did not succeed:" << std::endl;
+        for (size_t i : failedUploads) std::cerr << "  " << targetPubs[i].at(0) << std::endl;
+        if (writePublicationsTsv(failedFile, targetPubs, resolvedIds, failedUploads)) {
+            std::cerr << "Listed in " << failedFile << ". ";
+        }
+        std::cerr << "Re-run this command to replace everything again." << std::endl;
+        rc = EXIT_FAILURE;
+    }
+
+    // 8. Confirm the database ended up with the expected number of records
+    const size_t expected = countBefore - targetIds.size() + (targetPubs.size() - failedUploads.size());
+    if (!getListOfPublications()) {
+        std::cerr << "FAILED: could not re-read the NIPNE list to confirm the result." << std::endl;
+        rc = EXIT_FAILURE;
+    }
+    else if (idsOnNIPNE.size() != expected) {
+        std::cerr << "FAILED: NIPNE now lists " << idsOnNIPNE.size() << " publications, expected " << expected << "." << std::endl;
+        rc = EXIT_FAILURE;
+    }
+    else {
+        std::cout << "Confirmed: NIPNE lists the expected " << expected << " publications." << std::endl;
+    }
+    return rc;
 }
 
 std::string getFullJournalName(const std::string& shortTitle) {
@@ -194,36 +471,32 @@ std::string getFullJournalName(const std::string& shortTitle) {
     }
 
     CURL* curl = curl_easy_init();
-    if (!curl) return shortTitle;
-
-    std::string query = "short_title:\"" + shortTitle + "\"";
-    std::string url = "https://inspirehep.net/api/journals?size=1&q=" + urlEncode(curl, query);
-
-    std::string responseBuffer;
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToString);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &responseBuffer);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Mozilla/5.0 (compatible; NIPNE-Updater/1.0)");
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    CURLcode res = curl_easy_perform(curl);
-    curl_easy_cleanup(curl);
-
-    if (res != CURLE_OK) {
+    if (!curl) {
+        journalLookupFailed = true;
         return shortTitle;
     }
 
+    std::string query = "short_title:\"" + shortTitle + "\"";
+    std::string url = INSPIRE_BASE_URL "/api/journals?size=1&q=" + urlEncode(curl, query);
+    curl_easy_cleanup(curl);
+
+    HttpResult r = httpRequest(url);
     Json::Value root;
+    if (!r.ok() || !parseJsonString(r.body, root)) {
+        // Not cached and not ignored: a wrong name here would silently change tip_revista.
+        std::cerr << "INSPIRE journal lookup failed for " << shortTitle << " (" << describe(r) << ")" << std::endl;
+        journalLookupFailed = true;
+        return shortTitle;
+    }
+
     std::string fullTitle = shortTitle;
 
-    if (parseJsonString(responseBuffer, root)) {
-        const Json::Value& hits = root["hits"]["hits"];
-        if (hits.isArray() && !hits.empty()) {
-            const Json::Value& meta = hits[0]["metadata"];
-            if (meta.isMember("journal_title") && meta["journal_title"].isMember("title") && meta["journal_title"]["title"].isString()) {
-                fullTitle = meta["journal_title"]["title"].asString();
-                std::transform(fullTitle.begin(), fullTitle.end(), fullTitle.begin(), ::toupper);
-            }
+    const Json::Value& hits = root["hits"]["hits"];
+    if (hits.isArray() && !hits.empty()) {
+        const Json::Value& meta = hits[0]["metadata"];
+        if (meta.isMember("journal_title") && meta["journal_title"].isMember("title") && meta["journal_title"]["title"].isString()) {
+            fullTitle = meta["journal_title"]["title"].asString();
+            std::transform(fullTitle.begin(), fullTitle.end(), fullTitle.begin(), ::toupper);
         }
     }
 
@@ -231,44 +504,37 @@ std::string getFullJournalName(const std::string& shortTitle) {
     return fullTitle;
 }
 
-void getInspirePublications(std::string author) {
+bool getInspirePublications(std::string author) {
     unsigned int page = 1;
     int noArticles = 0;
     int duplicateArts = 0;
+    std::set<long> seenIds; // every record returned, including those filtered out below
+    size_t expectedTotal = 0;
 
     std::cout << "Probing INSPIRE-HEP DB for author: " << author << "..." << std::endl;
 
     while (true) {
-        std::string queryLine = "https://inspirehep.net/api/literature?sort=mostrecent&size=250&page="
+        std::string queryLine = INSPIRE_BASE_URL "/api/literature?sort=mostrecent&size=250&page="
             + std::to_string(page)
             + "&fields=titles,dois,citation_count,citation_count_without_self_citations,document_type,collaborations,publication_info,author_count"
             + "&q=find%20a%20" + author + "%20and%20tc%20p";
 
-        std::string responseBuffer;
-        CURL* curl = curl_easy_init();
-        if (curl) {
-            curl_easy_setopt(curl, CURLOPT_URL, queryLine.c_str());
-            curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToString);
-            curl_easy_setopt(curl, CURLOPT_WRITEDATA, &responseBuffer);
-            curl_easy_setopt(curl, CURLOPT_USERAGENT, "Mozilla/5.0 (compatible; NIPNE-Updater/1.0)");
-            curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-            CURLcode res = curl_easy_perform(curl);
-            if (res != CURLE_OK) {
-                fprintf(stderr, "curl perform for inspire site failed: %s\n", curl_easy_strerror(res));
-                curl_easy_cleanup(curl);
-                break;
-            }
-            curl_easy_cleanup(curl);
+        HttpResult r = httpRequest(queryLine);
+        if (!r.ok()) {
+            std::cerr << "INSPIRE request for page " << page << " failed: " << describe(r) << std::endl;
+            return false;
         }
 
         Json::Value root;
-        if (!parseJsonString(responseBuffer, root) || !root.isMember("hits") || !root["hits"].isMember("hits")) {
-            std::cout << "Finished or error parsing INSPIRE JSON on page " << page << "." << std::endl;
-            break;
+        if (!parseJsonString(r.body, root) || !root.isObject() || !root["hits"].isObject()
+            || !root["hits"]["hits"].isArray() || !root["hits"]["total"].isIntegral()) {
+            std::cerr << "INSPIRE returned an unexpected response on page " << page << "." << std::endl;
+            return false;
         }
 
+        expectedTotal = static_cast<size_t>(root["hits"]["total"].asLargestUInt());
         const Json::Value& myArts = root["hits"]["hits"];
-        if (!myArts.isArray() || myArts.empty()) {
+        if (myArts.empty()) {
             break;
         }
 
@@ -284,6 +550,7 @@ void getInspirePublications(std::string author) {
                     ID = static_cast<long>(item["id"].asLargestInt());
                 }
             }
+            seenIds.insert(ID);
 
             if (!item.isMember("metadata") || !item["metadata"].isObject()) continue;
             const Json::Value& meta = item["metadata"];
@@ -385,9 +652,21 @@ void getInspirePublications(std::string author) {
                 j_full       // 9
             };
         }
+        if (seenIds.size() >= expectedTotal) {
+            break;
+        }
         page++;
     }
+
+    if (seenIds.size() != expectedTotal) {
+        std::cerr << "INSPIRE reported " << expectedTotal << " records but returned " << seenIds.size() << "." << std::endl;
+        return false;
+    }
+    if (journalLookupFailed) {
+        return false;
+    }
     std::cout << "FINISHED PROBING INSPIREHEP DB. FOUND " << publicationMap.size() << " UNIQUE ARTICLES!" << std::endl;
+    return true;
 }
 
 void readSRI(std::string file) {
@@ -410,11 +689,12 @@ void readSRI(std::string file) {
     SRIfile.close();
 }
 
-void login(std::string uname, std::string pass) {
+bool login(std::string uname, std::string pass) {
+    bool loggedIn = false;
     CURL* curl = curl_easy_init();
-    if (!curl) return;
+    if (!curl) return false;
 
-    std::string loginPage = "https://dbpub.nipne.ro/login.php";
+    std::string loginPage = NIPNE_BASE_URL "/login.php";
     std::string postData = "utilizator=" + urlEncode(curl, uname) +
         "&parola=" + urlEncode(curl, pass);
 
@@ -425,7 +705,7 @@ void login(std::string uname, std::string pass) {
     curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "");
     curl_easy_setopt(curl, CURLOPT_COOKIEJAR, "logon.txt");
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_REFERER, "https://dbpub.nipne.ro/index.php");
+    curl_easy_setopt(curl, CURLOPT_REFERER, NIPNE_BASE_URL "/index.php");
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
 
     CURLcode res = curl_easy_perform(curl);
@@ -435,6 +715,7 @@ void login(std::string uname, std::string pass) {
     else {
         if (stringPage.find("logout.php") != std::string::npos) {
             std::cout << "Login SUCCESSFUL (session active)!" << std::endl;
+            loggedIn = true;
         }
         else {
             std::cout << "Login did NOT authenticate. Server returned:\n"
@@ -442,26 +723,25 @@ void login(std::string uname, std::string pass) {
         }
     }
     curl_easy_cleanup(curl);
+    return loggedIn;
 }
 
-void getListOfPublications() {
+bool getListOfPublications() {
     stringPage.clear();
     publicationsOnNIPNE.clear();
     articlesOnNIPNE.clear();
     idsOnNIPNE.clear();
     yearsOnNIPNE.clear();
 
-    CURL* curl = curl_easy_init();
-    if (curl) {
-        curl_easy_setopt(curl, CURLOPT_URL, "https://dbpub.nipne.ro/vizualizare_lucrari.php");
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, getString);
-        curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "logon.txt");
-        curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-        CURLcode res = curl_easy_perform(curl);
-        if (res != CURLE_OK)
-            fprintf(stderr, "curl perform in getListOfPublications failed: %s\n", curl_easy_strerror(res));
-        curl_easy_cleanup(curl);
+    HttpOptions listOpts;
+    listOpts.useNipneSession = true;
+    HttpResult listResult = httpRequest(NIPNE_BASE_URL "/vizualizare_lucrari.php", listOpts);
+    if (!listResult.ok()) {
+        std::cerr << "Could not fetch the NIPNE list: " << describe(listResult) << std::endl;
+        return false;
     }
+    stringPage = listResult.body;
+    lastListingHtml = stringPage;
 
     unsigned long pubNo = 1;
     size_t pubLoc = 0;
@@ -473,8 +753,15 @@ void getListOfPublications() {
 
         std::string title = stringPage.substr(pubLoc, stringPage.find("</i>", pubLoc) - pubLoc);
 
-        size_t codeStart = stringPage.find("<code>", pubLoc) + 6;
-        std::string artRef = stringPage.substr(codeStart, stringPage.find("&nbsp;", codeStart) - codeStart);
+        // Nothing past the next entry belongs to this one.
+        const size_t entryEnd = stringPage.find(std::to_string(pubNo + 1) + "&nbsp;<i>", pubLoc);
+
+        std::string artRef = "";
+        size_t codeTag = stringPage.find("<code>", pubLoc);
+        if (codeTag != std::string::npos && codeTag < entryEnd) {
+            size_t codeStart = codeTag + 6;
+            artRef = stringPage.substr(codeStart, stringPage.find("&nbsp;", codeStart) - codeStart);
+        }
 
         // Extract 4-digit year from "(YYYY)" in artRef
         std::string itemYear = "";
@@ -485,7 +772,7 @@ void getListOfPublications() {
 
         std::string pubId = "";
         size_t delLoc = stringPage.find(delPrefix, pubLoc);
-        if (delLoc != std::string::npos) {
+        if (delLoc != std::string::npos && delLoc < entryEnd) {
             delLoc += delPrefix.length();
             pubId = stringPage.substr(delLoc, stringPage.find('"', delLoc) - delLoc);
         }
@@ -497,10 +784,26 @@ void getListOfPublications() {
         pubNo++;
     }
     std::cout << "Found " << idsOnNIPNE.size() << " publications currently on NIPNE." << std::endl;
+
+    // Every delete link on the page must belong to a parsed entry. Otherwise parsing stopped
+    // early, and the entries it missed would survive next to their re-uploaded copies.
+    std::set<std::string> linkedIds;
+    for (size_t pos = stringPage.find(delPrefix); pos != std::string::npos; pos = stringPage.find(delPrefix, pos + 1)) {
+        size_t idStart = pos + delPrefix.length();
+        linkedIds.insert(stringPage.substr(idStart, stringPage.find('"', idStart) - idStart));
+    }
     stringPage.clear();
+    for (const auto& id : idsOnNIPNE) {
+        linkedIds.erase(id);
+    }
+    if (!linkedIds.empty()) {
+        std::cerr << "The NIPNE page has " << linkedIds.size() << " delete link(s) outside the parsed entries." << std::endl;
+        return false;
+    }
+    return true;
 }
 
-std::string getNipneJournalId(std::string& tag) {
+std::string getNipneJournalId(std::string& tag, bool* failed) {
     if (tag.empty()) return "";
 
     auto it = journalIdCache.find(tag);
@@ -511,16 +814,18 @@ std::string getNipneJournalId(std::string& tag) {
     CURL* curl = curl_easy_init();
     if (!curl) return "";
 
+    bool lookupFailed = false;
     auto queryGetId = [&](const std::string& candidateTag) -> std::string {
-        std::string getidUrl = "https://dbpub.nipne.ro/autoc/getid.php?q=" + urlEncode(curl, candidateTag);
-        std::string responseBuffer;
-        curl_easy_setopt(curl, CURLOPT_URL, getidUrl.c_str());
-        curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToString);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &responseBuffer);
-        curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "logon.txt");
-        CURLcode res = curl_easy_perform(curl);
-        if (res != CURLE_OK) return "";
+        std::string getidUrl = NIPNE_BASE_URL "/autoc/getid.php?q=" + urlEncode(curl, candidateTag);
+        HttpOptions getOpts;
+        getOpts.useNipneSession = true;
+        HttpResult r = httpRequest(getidUrl, getOpts);
+        if (!r.ok()) {
+            std::cerr << "NIPNE journal lookup failed for " << candidateTag << ": " << describe(r) << std::endl;
+            lookupFailed = true;
+            return "";
+        }
+        const std::string& responseBuffer = r.body;
 
         size_t valPos = responseBuffer.find("value=\"");
         if (valPos != std::string::npos) {
@@ -540,6 +845,11 @@ std::string getNipneJournalId(std::string& tag) {
     }
 
     curl_easy_cleanup(curl);
+    if (lookupFailed) {
+        // A network failure is not "journal unknown": don't cache it or treat it as a real answer.
+        if (failed) *failed = true;
+        return "";
+    }
     journalIdCache[tag] = idRevista;
     return idRevista;
 }
@@ -549,24 +859,21 @@ bool deletePublicationById(const std::string& id) {
     CURL* curl = curl_easy_init();
     if (!curl) return false;
 
-    std::string delUrl = "https://dbpub.nipne.ro/stergere_lucrare.php";
+    std::string delUrl = NIPNE_BASE_URL "/stergere_lucrare.php";
     std::string postFields = "id=" + urlEncode(curl, id) +
         "&submit=" + urlEncode(curl, "delete this record !");
-    std::string referer = "https://dbpub.nipne.ro/stergere_lucrare.php?id=" + id;
-
-    std::string responseBuffer;
-    curl_easy_setopt(curl, CURLOPT_URL, delUrl.c_str());
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postFields.c_str());
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToString);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &responseBuffer);
-    curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "logon.txt");
-    curl_easy_setopt(curl, CURLOPT_REFERER, referer.c_str());
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-
-    CURLcode res = curl_easy_perform(curl);
     curl_easy_cleanup(curl);
 
-    return (res == CURLE_OK && responseBuffer.find("successfully deleted!") != std::string::npos);
+    HttpOptions opts;
+    opts.postFields = &postFields;
+    opts.useNipneSession = true;
+    opts.referer = NIPNE_BASE_URL "/stergere_lucrare.php?id=" + id;
+    // Repeating a delete can't create a record. If the first attempt did land, the retry
+    // reports failure and the run stops before uploading, which is the safe direction.
+    opts.safeToRepeat = true;
+
+    HttpResult r = httpRequest(delUrl, opts);
+    return (r.code == CURLE_OK && r.body.find("successfully deleted!") != std::string::npos);
 }
 
 void deletePublicationByTitle(const std::string& targetTitle) {
@@ -614,32 +921,24 @@ bool placePublication(const std::vector<std::string>& pub, const std::string& id
         "&nr_citari=" + urlEncode(curl, nr_citari) +
         "&submit=" + urlEncode(curl, submit);
 
-    std::string responseBuffer;
-    curl_easy_setopt(curl, CURLOPT_URL, "https://dbpub.nipne.ro/inregistrare_lucrare.php");
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postFields.c_str());
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToString);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &responseBuffer);
-    curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "logon.txt");
-    curl_easy_setopt(curl, CURLOPT_REFERER, "https://dbpub.nipne.ro/adauga_lucrare.php");
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-
-    CURLcode res = curl_easy_perform(curl);
     curl_easy_cleanup(curl);
 
-    return (res == CURLE_OK && responseBuffer.find("Inregistrarea a fost efectuata cu succes") != std::string::npos);
+    HttpOptions opts;
+    opts.postFields = &postFields;
+    opts.useNipneSession = true;
+    opts.referer = NIPNE_BASE_URL "/adauga_lucrare.php";
+    opts.safeToRepeat = false;
+
+    HttpResult r = httpRequest(NIPNE_BASE_URL "/inregistrare_lucrare.php", opts);
+    return (r.code == CURLE_OK && r.body.find("Inregistrarea a fost efectuata cu succes") != std::string::npos);
 }
 
-void deleteAllPublications(unsigned int numThreads) {
-    std::vector<std::string> targetIds;
-    for (size_t i = 0; i < idsOnNIPNE.size(); ++i) {
-        if (!yr.empty() && yearsOnNIPNE[i] != yr) continue;
-        targetIds.push_back(idsOnNIPNE[i]);
-    }
-
+std::vector<std::string> deleteAllPublications(const std::vector<std::string>& targetIds, unsigned int numThreads) {
+    std::vector<std::string> failedIds;
     if (targetIds.empty()) {
         std::cout << "No publications to delete on NIPNE"
             << (yr.empty() ? "." : (" for year " + yr + ".")) << std::endl;
-        return;
+        return failedIds;
     }
 
     std::cout << "Deleting " << targetIds.size() << " publications from NIPNE using "
@@ -647,12 +946,14 @@ void deleteAllPublications(unsigned int numThreads) {
 
     std::atomic<size_t> idx{ 0 };
     std::atomic<size_t> deletedCount{ 0 };
+    std::vector<char> succeeded(targetIds.size(), 0); // each worker writes only its own slots
 
     auto worker = [&]() {
         while (true) {
             size_t current = idx.fetch_add(1);
             if (current >= targetIds.size()) break;
             if (deletePublicationById(targetIds[current])) {
+                succeeded[current] = 1;
                 size_t done = ++deletedCount;
                 std::cout << "Deleted " << done << " / " << targetIds.size() << "\r" << std::flush;
             }
@@ -666,25 +967,20 @@ void deleteAllPublications(unsigned int numThreads) {
     for (auto& f : futures) f.get();
 
     std::cout << "\nFinished deleting " << deletedCount << " / " << targetIds.size() << " publications." << std::endl;
+
+    for (size_t i = 0; i < targetIds.size(); ++i) {
+        if (!succeeded[i]) failedIds.push_back(targetIds[i]);
+    }
+    return failedIds;
 }
 
-void uploadAllPublications(unsigned int numThreads) {
-    std::vector<std::vector<std::string>> targetPubs;
-    std::vector<std::string> resolvedIds;
-
-    // Pre-resolve NIPNE journal IDs sequentially (cached per unique journal)
-    for (auto& kv : publicationMap) {
-        auto pub = kv.second;
-        if (!yr.empty() && pub.at(8) != yr) continue;
-        std::string idRev = getNipneJournalId(pub.at(9));
-        targetPubs.push_back(pub);
-        resolvedIds.push_back(idRev);
-    }
-
+std::vector<size_t> uploadAllPublications(const std::vector<std::vector<std::string>>& targetPubs,
+    const std::vector<std::string>& resolvedIds, unsigned int numThreads) {
+    std::vector<size_t> failedIndices;
     if (targetPubs.empty()) {
         std::cout << "No INSPIRE publications to upload"
             << (yr.empty() ? "." : (" for year " + yr + ".")) << std::endl;
-        return;
+        return failedIndices;
     }
 
     std::cout << "Uploading " << targetPubs.size() << " publications to NIPNE using "
@@ -692,12 +988,14 @@ void uploadAllPublications(unsigned int numThreads) {
 
     std::atomic<size_t> idx{ 0 };
     std::atomic<size_t> uploadedCount{ 0 };
+    std::vector<char> succeeded(targetPubs.size(), 0); // each worker writes only its own slots
 
     auto worker = [&]() {
         while (true) {
             size_t current = idx.fetch_add(1);
             if (current >= targetPubs.size()) break;
             if (placePublication(targetPubs[current], resolvedIds[current])) {
+                succeeded[current] = 1;
                 size_t done = ++uploadedCount;
                 std::cout << "Uploaded " << done << " / " << targetPubs.size() << "\r" << std::flush;
             }
@@ -711,6 +1009,11 @@ void uploadAllPublications(unsigned int numThreads) {
     for (auto& f : futures) f.get();
 
     std::cout << "\nFinished uploading " << uploadedCount << " / " << targetPubs.size() << " publications." << std::endl;
+
+    for (size_t i = 0; i < targetPubs.size(); ++i) {
+        if (!succeeded[i]) failedIndices.push_back(i);
+    }
+    return failedIndices;
 }
 
 void testJournalMappings() {
