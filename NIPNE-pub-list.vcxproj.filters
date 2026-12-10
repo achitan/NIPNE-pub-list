@@ -18,6 +18,14 @@
     <ClCompile Include="NIPNE-pub-list.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="ais.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="ais.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <Text Include="outputXML.html">

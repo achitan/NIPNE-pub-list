@@ -26,6 +26,7 @@
 #include <csignal>
 #include <filesystem>
 #include <random>
+#include "ais.h"
 #ifdef _WIN32
     #define WIN32_LEAN_AND_MEAN
     #define NOMINMAX
@@ -343,12 +344,39 @@ static bool obtainPassword(std::string& password) {
 
 namespace po = boost::program_options;
 
+static int runAis(const std::string& author, const std::string& jifFile, const std::string& rifFile) {
+    ais::InspireAccess inspire;
+    inspire.fetch = [](const std::string& pathAndQuery, std::string& body, std::string& error) {
+        HttpResult r = httpRequest(INSPIRE_BASE_URL + pathAndQuery);
+        if (!r.ok()) {
+            error = describe(r);
+            return false;
+        }
+        body = std::move(r.body);
+        return true;
+    };
+    inspire.fullJournalName = [](const std::string& shortTitle) { return getFullJournalName(shortTitle); };
+
+    curl_global_init(CURL_GLOBAL_ALL);
+    int rc = EXIT_FAILURE;
+    try {
+        rc = ais::run(author, jifFile, rifFile, inspire);
+        if (journalLookupFailed) rc = EXIT_FAILURE;
+    }
+    catch (const std::exception& e) {
+        std::cerr << "Stopped by an unexpected error: " << e.what() << std::endl;
+    }
+    curl_global_cleanup();
+    return rc;
+}
+
 int main(int argc, char* argv[]) {
     static std::string author;
     static std::string uname = "";
     static std::string pass = "";
     static std::string SRIfileName = "";
     bool testrun = false;
+    bool aisMode = false;
     RunFlags flags;
 
     po::options_description desc("Allowed options");
@@ -362,6 +390,9 @@ int main(int argc, char* argv[]) {
         ("dry-run", po::bool_switch(&flags.dryRun), "run every check and print the plan, without deleting or uploading")
         ("allow-empty", po::bool_switch(&flags.allowEmpty), "accept an empty NIPNE listing (first run, or recovery after a wipe)")
         ("allow-shrink", po::bool_switch(&flags.allowShrink), "proceed even if far fewer articles will be uploaded than deleted")
+        ("ais", po::bool_switch(&aisMode), "print the author's AIS score (needs --jif-file or --rif-file); never contacts NIPNE")
+        ("jif-file,j", po::value<std::string>(), "journal,year,JIF table used by --ais")
+        ("rif-file,r", po::value<std::string>(), "journal,year,RIF table: JIF = RIF * 3.7 when the JIF table has no value")
         ;
     po::variables_map vm;
     try {
@@ -375,6 +406,19 @@ int main(int argc, char* argv[]) {
 
     if (vm.count("help")) {
         std::cout << desc << std::endl;
+        return EXIT_FAILURE;
+    }
+    // Checked first: without --ais this command line would go on to update NIPNE.
+    if ((vm.count("jif-file") || vm.count("rif-file")) && !aisMode) {
+        std::cerr << "--jif-file and --rif-file only work together with --ais." << std::endl;
+        return EXIT_FAILURE;
+    }
+    if (aisMode && !vm.count("jif-file") && !vm.count("rif-file")) {
+        std::cerr << "--ais needs a table: add --jif-file <file> or --rif-file <file>." << std::endl;
+        return EXIT_FAILURE;
+    }
+    if (aisMode && vm.count("year")) {
+        std::cerr << "--year is not supported with --ais: the score covers all years." << std::endl;
         return EXIT_FAILURE;
     }
     if (vm.count("author")) {
@@ -393,6 +437,12 @@ int main(int argc, char* argv[]) {
         std::cout << "Author query is: " << author << std::endl;
         std::cout << "TEST RUN SUCCESSFUL!" << std::endl;
         return EXIT_SUCCESS;
+    }
+    if (aisMode) {
+        const auto fileOption = [&vm](const char* name) {
+            return vm.count(name) ? vm[name].as<std::string>() : std::string();
+        };
+        return runAis(author, fileOption("jif-file"), fileOption("rif-file"));
     }
     if (vm.count("srifile")) {
         std::cout << "File containing SRI: " << vm["srifile"].as<std::string>() << std::endl;

@@ -148,6 +148,10 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="NIPNE-pub-list.cpp" />
+    <ClCompile Include="ais.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="ais.h" />
   </ItemGroup>
   <ItemGroup>
     <Text Include="outputXML.html" />

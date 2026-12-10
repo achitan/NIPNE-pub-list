@@ -370,3 +370,9 @@ logon.txt
 nipne-backup-*
 nipne-upload-plan-*
 nipne-failed-uploads-*
+
+# JCR values are licensed data and this repository is public
+jif*.csv
+jif*.tsv
+jif*.txt
+rif*.csv
