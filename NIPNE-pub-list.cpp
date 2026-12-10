@@ -29,6 +29,7 @@ static std::vector<std::string> yearsOnNIPNE;
 static std::map<std::string, std::string> journalIdCache; // NIPNE tag -> id_revista
 static std::map<std::string, float> SRImap;
 static std::string yr;
+static std::string authorSearch; // the -a value as typed, before it is encoded for the query
 
 // Thread-safe callback: writes to the std::string* passed via CURLOPT_WRITEDATA
 static size_t writeToString(void* contents, size_t size, size_t nmemb, void* userp) {
@@ -121,6 +122,7 @@ int main(int argc, char* argv[]) {
     if (vm.count("author")) {
         std::cout << "Author: " << vm["author"].as<std::string>() << std::endl;
         author = vm["author"].as<std::string>();
+        authorSearch = author;
         while (author.find(" ") != std::string::npos)
             author.replace(author.find(" "), 1, "%20");
     }
@@ -353,7 +355,7 @@ void getInspirePublications(std::string author) {
 
             std::string authorsStr = "Adrian Chitan et al.";
             if (!coll.empty() && coll.find("ATLAS") != std::string::npos) {
-                authorsStr = "ATLAS Collaboration (George Aad, ..., Adrian Chitan, ...)";
+                authorsStr = "ATLAS Collaboration (George Aad, ..., " + authorSearch + ", ...)";
             }
             std::string no_auths = std::to_string(numAuthors);
 
